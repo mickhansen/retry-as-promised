@@ -10,6 +10,7 @@ sinon.usingPromise(Promise);
 
 describe('Global Promise', function() {
   var retry = require('../').default;
+  var TimeoutError = require('../').TimeoutError;
   var applyJitter = require('../').applyJitter;
 
 
@@ -126,6 +127,85 @@ describe('Global Promise', function() {
         .then(function() {
           expect(this.count).to.equal(3);
         }.bind(this));
+    });
+
+    it('should retry on TimeoutError when TimeoutError is matched', function() {
+      var attempts = 0;
+      var resolved = this.soResolved;
+      return expect(
+        retry(
+          function() {
+            attempts++;
+            if (attempts < 3) {
+              return delay(200);
+            }
+            return Promise.resolve(resolved);
+          },
+          {
+            max: 3,
+            backoffBase: 0,
+            timeout: 50,
+            match: [TimeoutError]
+          }
+        )
+      )
+        .to.eventually.equal(resolved)
+        .then(function() {
+          expect(attempts).to.equal(3);
+        });
+    });
+
+    it('should reject with TimeoutError after exhausting retries when TimeoutError is matched', function() {
+      var attempts = 0;
+      return expect(
+        retry(
+          function() {
+            attempts++;
+            return delay(200);
+          },
+          {
+            max: 3,
+            backoffBase: 0,
+            timeout: 40,
+            match: [/TimeoutError/]
+          }
+        )
+      )
+        .to.eventually.be.rejectedWith(TimeoutError)
+        .then(function() {
+          expect(attempts).to.equal(3);
+        });
+    });
+
+    it('should not emit unhandled rejection when a timed-out attempt rejects later', function() {
+      var attempts = 0;
+      var resolved = this.soResolved;
+      return expect(
+        retry(
+          function() {
+            attempts++;
+            if (attempts === 1) {
+              return delay(80).then(function() {
+                throw new Error('late failure');
+              });
+            }
+            return Promise.resolve(resolved);
+          },
+          {
+            max: 2,
+            backoffBase: 0,
+            timeout: 30,
+            match: [TimeoutError]
+          }
+        )
+      )
+        .to.eventually.equal(resolved)
+        .then(function() {
+          return delay(100);
+        })
+        .then(function() {
+          expect(attempts).to.equal(2);
+        });
     });
   });
 
