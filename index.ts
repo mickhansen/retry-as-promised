@@ -82,65 +82,87 @@ export function retryAsPromised<T>(callback : RetryCallback<T>, optionsInput : O
   };
 
   if (options.match && !Array.isArray(options.match)) options.match = [options.match];
-  if (options.report) options.report('Trying ' + options.name + ' #' + options.$current + ' at ' + new Date().toLocaleTimeString(), options);
 
-  return new Promise(function(resolve, reject) {
-    let timeout : NodeJS.Timeout | undefined;
-    let backoffTimeout : NodeJS.Timeout | undefined;
+  return new Promise<T>(function(resolve, reject) {
     let lastError : Error | undefined;
 
-    if (options.timeout) {
-      timeout = setTimeout(function() {
-        if (backoffTimeout) clearTimeout(backoffTimeout);
-        reject(new TimeoutError(options.name + ' timed out', lastError));
-      }, options.timeout);
+    function runAttempt() {
+      if (options.report) {
+        options.report('Trying ' + options.name + ' #' + options.$current + ' at ' + new Date().toLocaleTimeString(), options);
+      }
+
+      let timeout : NodeJS.Timeout | undefined;
+      let attemptPromise : Promise<T>;
+      try {
+        attemptPromise = Promise.resolve(callback({ current: options.$current }));
+      } catch (syncErr) {
+        attemptPromise = Promise.reject(syncErr);
+      }
+
+      let racePromise : Promise<T>;
+      if (options.timeout) {
+        const timeoutPromise = new Promise<never>(function(_, rejectTimeout) {
+          timeout = setTimeout(function() {
+            rejectTimeout(new TimeoutError(options.name + ' timed out', lastError));
+          }, options.timeout);
+        });
+        // Prevent unhandled rejection if callback rejects after timing out
+        attemptPromise.catch(function() {});
+        racePromise = Promise.race([attemptPromise, timeoutPromise]);
+      } else {
+        racePromise = attemptPromise;
+      }
+
+      racePromise
+        .then(function(result) {
+          if (timeout) clearTimeout(timeout);
+          resolve(result);
+        })
+        .catch(function(err) {
+          if (timeout) clearTimeout(timeout);
+
+          const isTimeout = err instanceof TimeoutError;
+          if (!isTimeout) {
+            lastError = err;
+          }
+          if (options.report) options.report((err && err.toString()) || err, options, err);
+
+          // Should not retry if max has been reached
+          var shouldRetry = options.$current! < options.max;
+          if (!shouldRetry) return reject(err);
+          if (isTimeout) {
+            // Only retry TimeoutError when explicitly matched so callers omitting match keep existing timeout behavior
+            shouldRetry = options.match.length > 0 && options.match.some(function (match) {
+              return matches(match, err);
+            });
+          } else {
+            shouldRetry = options.match.length === 0 || options.match.some(function (match) {
+              return matches(match, err);
+            });
+          }
+          if (!shouldRetry) return reject(err);
+
+          var retryDelay = options.backoffBase * Math.pow(options.backoffExponent, options.$current - 1);
+          const backoffJitter = options.backoffJitter;
+          if (backoffJitter !== undefined) {
+            retryDelay = applyJitter(retryDelay, backoffJitter);
+          }
+
+          // Do some accounting
+          options.$current++;
+          if (options.report) options.report(`Retrying ${options.name} (${options.$current})`, options);
+
+          if (retryDelay) {
+            // Use backoff function to ease retry rate
+            if (options.report) options.report(`Delaying retry of ${options.name} by ${retryDelay}`, options);
+            setTimeout(runAttempt, retryDelay);
+          } else {
+            runAttempt();
+          }
+        });
     }
 
-    Promise.resolve(callback({ current: options.$current }))
-      .then(resolve)
-      .then(function() {
-        if (timeout) clearTimeout(timeout);
-        if (backoffTimeout) clearTimeout(backoffTimeout);
-      })
-      .catch(function(err) {
-        if (timeout) clearTimeout(timeout);
-        if (backoffTimeout) clearTimeout(backoffTimeout);
-
-        lastError = err;
-        if (options.report) options.report((err && err.toString()) || err, options, err);
-
-        // Should not retry if max has been reached
-        var shouldRetry = options.$current! < options.max;
-        if (!shouldRetry) return reject(err);
-        shouldRetry = options.match.length === 0 || options.match.some(function (match) {
-          return matches(match, err)
-        });
-        if (!shouldRetry) return reject(err);
-
-        var retryDelay = options.backoffBase * Math.pow(options.backoffExponent, options.$current - 1);
-        const backoffJitter = options.backoffJitter;
-        if (backoffJitter !== undefined) {
-          retryDelay = applyJitter(retryDelay, backoffJitter);
-        }
-
-        // Do some accounting
-        options.$current++;
-        if (options.report) options.report(`Retrying ${options.name} (${options.$current})`, options);
-
-        if (retryDelay) {
-          // Use backoff function to ease retry rate
-          if (options.report) options.report(`Delaying retry of ${options.name} by ${retryDelay}`, options);
-          backoffTimeout = setTimeout(function() {
-            retryAsPromised(callback, options)
-              .then(resolve)
-              .catch(reject);
-          }, retryDelay);
-        } else {
-          retryAsPromised(callback, options)
-            .then(resolve)
-            .catch(reject);
-        }
-      });
+    runAttempt();
   });
 };
 
